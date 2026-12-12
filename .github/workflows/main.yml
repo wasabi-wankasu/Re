@@ -1,0 +1,141 @@
+name: Build Unsigned IPA & Notify Discord
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'incoming/**'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Parse commit metadata
+        id: meta
+        run: |
+          MSG="${{ github.event.head_commit.message }}"
+          # 形式: build:<AppName>:<ext>
+          RAW_NAME=$(echo "$MSG" | cut -d':' -f2)
+          EXT=$(echo "$MSG" | cut -d':' -f3)
+          SAFE_NAME=$(echo "${RAW_NAME:-MyApp}" | tr -cd '[:alnum:]_-')
+          [ -z "$SAFE_NAME" ] && SAFE_NAME="MyApp"
+          echo "app_name=$SAFE_NAME" >> "$GITHUB_OUTPUT"
+          echo "ext=${EXT:-swift}" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare source
+        run: |
+          rm -rf work && mkdir -p work
+          if [ "${{ steps.meta.outputs.ext }}" = "zip" ]; then
+            unzip -q incoming/payload.zip -d work
+            rm -rf work/__MACOSX
+          else
+            cp incoming/payload.swift work/App.swift
+          fi
+
+      - name: Detect or generate Xcode project
+        id: proj
+        run: |
+          APP_NAME="${{ steps.meta.outputs.app_name }}"
+          WORKSPACE=$(find work -maxdepth 3 -name "*.xcworkspace" -not -path "*/.*" -not -path "*.xcodeproj/*" | head -n 1)
+          PROJECT=$(find work -maxdepth 3 -name "*.xcodeproj" -not -path "*/.*" | head -n 1)
+
+          if [ -z "$WORKSPACE" ] && [ -z "$PROJECT" ]; then
+            brew install xcodegen
+            cat <<EOF > work/project.yml
+          name: ${APP_NAME}
+          options:
+            bundleIdPrefix: com.local
+          targets:
+            ${APP_NAME}:
+              type: application
+              platform: iOS
+              deploymentTarget: "16.0"
+              sources:
+                - path: .
+                  excludes:
+                    - "project.yml"
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: com.local.${APP_NAME}
+                  CODE_SIGNING_ALLOWED: NO
+          EOF
+            (cd work && xcodegen generate)
+            PROJECT="work/${APP_NAME}.xcodeproj"
+          fi
+
+          if [ -n "$WORKSPACE" ]; then
+            TARGET_FLAG="-workspace \"$WORKSPACE\""
+            SCHEME=$(xcodebuild -list -json -workspace "$WORKSPACE" | jq -r '.workspace.schemes[0]')
+          else
+            TARGET_FLAG="-project \"$PROJECT\""
+            SCHEME=$(xcodebuild -list -json -project "$PROJECT" | jq -r '.project.schemes[0]')
+          fi
+
+          echo "target_flag=$TARGET_FLAG" >> "$GITHUB_OUTPUT"
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+
+      - name: Build unsigned .app
+        run: |
+          eval xcodebuild build \
+            ${{ steps.proj.outputs.target_flag }} \
+            -scheme "${{ steps.proj.outputs.scheme }}" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO
+
+      - name: Package .ipa
+        run: |
+          APP_PATH=$(find build/Build/Products -maxdepth 2 -name "*.app" | head -n 1)
+          mkdir -p Payload
+          cp -r "$APP_PATH" Payload/
+          zip -r -9 "${{ steps.meta.outputs.app_name }}.ipa" Payload
+
+      - name: Create GitHub Release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-$(date +%Y%m%d-%H%M%S)"
+          IPA_FILE="${{ steps.meta.outputs.app_name }}.ipa"
+          gh release create "$TAG" "$IPA_FILE" \
+            --title "${{ steps.meta.outputs.app_name }} ($TAG)" \
+            --notes "Auto-built unsigned IPA"
+          DOWNLOAD_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${IPA_FILE}"
+          RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/${TAG}"
+          echo "download_url=$DOWNLOAD_URL" >> "$GITHUB_OUTPUT"
+          echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Notify Discord (Success)
+        env:
+          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          MSG=$(printf "✅ **%s** のIPAビルド完了！\n📦 直ダウンロード: %s\n🔗 Releaseページ: %s" \
+            "${{ steps.meta.outputs.app_name }}" \
+            "${{ steps.release.outputs.download_url }}" \
+            "${{ steps.release.outputs.release_url }}")
+          jq -n --arg content "$MSG" '{content: $content}' | \
+            curl -sS -X POST -H "Content-Type: application/json" -d @- "$WEBHOOK_URL"
+
+      - name: Notify Discord (Failure)
+        if: failure()
+        env:
+          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          MSG=$(printf "❌ **%s** のIPAビルド失敗\nログ: %s" \
+            "${{ steps.meta.outputs.app_name }}" "$RUN_URL")
+          jq -n --arg content "$MSG" '{content: $content}' | \
+            curl -sS -X POST -H "Content-Type: application/json" -d @- "$WEBHOOK_URL"
